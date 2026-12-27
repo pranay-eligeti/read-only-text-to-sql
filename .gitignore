@@ -1,6 +1,11 @@
 __pycache__/
+*.pyc
+.pytest_cache/
 .venv/
 runs/
 .env
-*.pyc
 *.db
+data/chinook/
+*.sqlite
+*.part
+.streamlit/secrets.toml
