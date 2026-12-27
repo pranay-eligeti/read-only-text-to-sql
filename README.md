@@ -37,12 +37,14 @@ Without a model, `python assistant.py "revenue by country"` runs one of three fi
 | Layer | What it stops |
 |---|---|
 | Statement check | anything not starting with `SELECT` or `WITH`; stacked statements |
-| Internal-name refusal | `sqlite_*`, `pragma_*`, `json_each`, `json_tree`, quoted or not |
+| Internal-name refusal | `sqlite_*`, `pragma_*`, `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree`, quoted or not |
 | Connection | writes (`mode=ro`, `query_only`), `ATTACH` (limit 0), extension loading |
-| Authorizer | every operation except `SELECT`, reads of this database's tables and listed functions; recursive CTEs |
-| Budgets | 2 s wall clock, 5,000,000 VM instructions, 1 MB per value, expression and compound limits, at most 1000 rows |
+| Authorizer | every operation except `SELECT`, reads of this database's tables and at most 40 calls to listed functions; recursive CTEs; built-in virtual tables such as `dbstat` |
+| Budgets | 2 s wall clock, 5,000,000 VM instructions, 100 kB per value, 5 MB per result, expression and compound limits, at most 1000 rows |
 
 **Why the name check exists.** SQLite does not invoke the authorizer for columns matched by `JOIN ... USING` or `NATURAL JOIN`, so `SELECT count(*) FROM Genre JOIN sqlite_master USING(name)` passed a table allowlist built on the authorizer alone. It is now refused and covered by tests. The price: a query with one of those strings inside a text literal is also refused.
+
+**Why the small value and call limits.** SQLite cannot be interrupted inside one function call, and counts instructions rather than time between checks of the clock. With 1 MB values, a query calling `instr` once per row took seconds per row and ran far past the 2 s limit. A watchdog thread now interrupts the statement, and the value and call limits bound how long a single row can take. The 2 s limit is therefore approximate: a single row of worst-case calls can overrun it by a few seconds.
 
 ## Measured results
 
@@ -89,7 +91,7 @@ python evaluate.py --split holdout --safety --output results/eval_qwen3_4b.json
 
 - A deny-by-default authorizer and name refusal reject some legitimate queries (for example `printf` or recursive CTEs).
 - Single-shot generation, no repair loop: errors are shown rather than retried.
-- The guard runs in the application process. A separate process with OS limits would isolate better.
+- The guard runs in the application process, with no hard memory or CPU limit. A separate process with OS limits would isolate better.
 
 ## Limitations
 

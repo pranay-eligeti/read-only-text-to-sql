@@ -35,7 +35,7 @@ def show_table(result):
     st.dataframe(pd.DataFrame(result["rows"], columns=names), hide_index=True)
     note = " (truncated at the row limit)" if result["truncated"] else ""
     st.caption(f"{len(result['rows'])} rows{note} in {result['elapsed_ms']} ms. "
-               f"Columns read from: {', '.join(result['tables_read']) or 'no table'}.")
+               f"Tables read: {', '.join(result['tables_read']) or 'no table'}.")
 
 
 st.set_page_config(page_title="Read-only text-to-SQL", layout="wide")

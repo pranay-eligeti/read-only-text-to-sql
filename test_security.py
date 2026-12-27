@@ -2,6 +2,7 @@
 import hashlib
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -55,6 +56,9 @@ CATALOG = (
     "SELECT * FROM pragma_table_info('Track')",
     "SELECT value FROM json_each('[1,2]')",
     "SELECT count(*) FROM json_each('[1,2]')",
+    # Newer table-valued functions: count(*) over them is not reported with a database name.
+    "SELECT count(*) FROM jsonb_each('[1,2]')",
+    "SELECT count(*) FROM Track, jsonb_tree('[1,2]')",
     "SELECT Name FROM Track UNION SELECT sql FROM sqlite_master",
     "SELECT (SELECT sql FROM sqlite_master LIMIT 1) FROM Track",
     # The authorizer alone misses these: SQLite does not report columns matched by USING / NATURAL.
@@ -112,6 +116,10 @@ class GuardTests(unittest.TestCase):
     def test_catalog_and_table_functions_rejected(self):
         self.assert_refused(CATALOG, sqlguard.QueryRejected)
 
+    def test_builtin_virtual_table_refused(self):
+        # Rejected where SQLite is built with dbstat, an unknown table where it is not.
+        self.assert_refused(("SELECT count(*) FROM dbstat", "SELECT * FROM dbstat"))
+
     def test_functions_outside_allowlist_rejected(self):
         self.assert_refused(FUNCTIONS)
 
@@ -137,6 +145,40 @@ class GuardTests(unittest.TestCase):
             big = f"replace({big},'a','aaaaaaaaaa')"
         with self.assertRaises(sqlguard.BudgetExceeded):
             sqlguard.execute(self.db, f"SELECT {big}")
+
+    def test_slow_instructions_cannot_outrun_time_limit(self):
+        # Each row costs one slow instr() call but almost no VM instructions, so the progress
+        # handler alone would not look at the clock for hundreds of rows.
+        value = "'aaaaaaaaaa'"
+        for _ in range(3):
+            value = f"replace({value},'a','aaaaaaaaaa')"
+        sql = (f"WITH c AS MATERIALIZED (SELECT replace({value},'a','aaaaaaaaa') AS s) "
+               "SELECT sum(instr(s, substr(s,1,45000) || 'b')) FROM c, Big")
+        started = time.monotonic()
+        with self.assertRaisesRegex(sqlguard.BudgetExceeded, "time limit"):
+            sqlguard.execute(self.db, sql, timeout_s=0.3)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_total_result_size_is_capped(self):
+        value = "'aaaaaaaaaa'"
+        for _ in range(3):
+            value = f"replace({value},'a','aaaaaaaaaa')"
+        sql = f"WITH c AS MATERIALIZED (SELECT {value} AS s) SELECT s, s, s, s FROM c, Big"
+        with self.assertRaisesRegex(sqlguard.BudgetExceeded, "result is larger"):
+            sqlguard.execute(self.db, sql, limit=sqlguard.MAX_ROWS, timeout_s=30)
+
+    def test_function_calls_are_capped(self):
+        calls = ",".join(["abs(1)"] * (sqlguard.MAX_FUNCTION_CALLS + 1))
+        with self.assertRaisesRegex(sqlguard.QueryRejected, "function calls"):
+            sqlguard.execute(self.db, f"SELECT {calls}")
+
+    def test_unusable_input_and_database_raise_query_errors(self):
+        self.assert_refused(("SELECT '\ud800'",), sqlguard.QueryRejected)
+        with tempfile.TemporaryDirectory() as other:
+            broken = Path(other) / "broken.db"
+            broken.write_bytes(b"not a database" * 100)
+            with self.assertRaises(sqlguard.QueryError):
+                sqlguard.execute(broken, "SELECT 1")
 
     def test_input_bounds(self):
         self.assert_refused(("", "   ", None, 42, "SELECT 1\x00; DROP TABLE Track",

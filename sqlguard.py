@@ -5,20 +5,27 @@ Layers, each independent of the others:
 2. Internal names (catalog tables, table-valued functions) are refused wherever they appear.
 3. Connection: opened with mode=ro, PRAGMA query_only, no extensions, ATTACH limit of zero.
 4. Authorizer: deny by default; only SELECT, reads of the database's own tables and listed functions.
-5. Resource limits: wall-clock deadline, VM instruction budget, row, value-size and complexity limits.
+5. Resource limits: wall-clock deadline, VM instruction budget, row, value-size, result-size,
+   function-call and complexity limits.
+
+A single SQLite instruction (one function call) cannot be interrupted, so the value-size and
+function-call limits are what bound the work done between two checks of the deadline.
 """
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
 
 MAX_SQL_CHARS = 10_000
 MAX_ROWS = 1000
-MAX_VALUE_BYTES = 1_000_000
+MAX_VALUE_BYTES = 100_000
+MAX_RESULT_BYTES = 5_000_000
+MAX_FUNCTION_CALLS = 40
 DEFAULT_TIMEOUT_S = 2.0
 DEFAULT_MAX_STEPS = 5_000_000
 PROGRESS_EVERY = 1000
-INTERNAL_NAMES = ("sqlite_", "pragma_", "json_each", "json_tree")
+INTERNAL_NAMES = ("sqlite_", "pragma_", "json_each", "json_tree", "jsonb_each", "jsonb_tree")
 
 ALLOWED_FUNCTIONS = frozenset({
     # aggregates
@@ -95,6 +102,10 @@ def check_statement(sql):
         raise QueryRejected("Query is too long")
     if "\x00" in sql:
         raise QueryRejected("Query contains a NUL character")
+    try:
+        sql.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise QueryRejected("Query is not valid Unicode text") from exc
     body = code_only(sql).strip()
     words = body.split(None, 1)
     first = words[0].split("(")[0].lower() if words else ""
@@ -129,11 +140,17 @@ def execute(path, sql, limit=100, timeout_s=DEFAULT_TIMEOUT_S, max_steps=DEFAULT
         raise QueryError("Database file not found")
 
     denied, tables_read, stop_reason = [], set(), []
+    function_calls = 0
     with closing(_connect_read_only(path)) as conn:
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA trusted_schema=OFF")
-        conn.enable_load_extension(False)
-        allowed_tables = readable_tables(conn)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.enable_load_extension(False)
+            allowed_tables = readable_tables(conn)
+            # Built-in virtual tables (dbstat and the like) exist without appearing in the catalog.
+            virtual_modules = {row[0].lower() for row in conn.execute("PRAGMA module_list")} - allowed_tables
+        except sqlite3.Error as exc:
+            raise QueryError(f"Cannot read database: {exc}") from exc
         for name, value in _SQLITE_LIMITS:
             conn.setlimit(getattr(sqlite3, name), value)
 
@@ -152,11 +169,12 @@ def execute(path, sql, limit=100, timeout_s=DEFAULT_TIMEOUT_S, max_steps=DEFAULT
             return 0
 
         def authorize(action, arg1, arg2, db_name, source):
+            nonlocal function_calls
             if action == sqlite3.SQLITE_SELECT:
                 return sqlite3.SQLITE_OK
             if action == sqlite3.SQLITE_READ:
                 table = (arg1 or "").lower()
-                internal = table.startswith(INTERNAL_NAMES)
+                internal = table.startswith(INTERNAL_NAMES) or table in virtual_modules
                 # SQLite reports count(*) over a table or CTE with no database name and no column.
                 row_count_only = db_name is None and not arg2
                 if not internal and db_name != "temp" and (row_count_only or table in allowed_tables):
@@ -166,7 +184,11 @@ def execute(path, sql, limit=100, timeout_s=DEFAULT_TIMEOUT_S, max_steps=DEFAULT
                 denied.append(f"read of {arg1}")
                 return sqlite3.SQLITE_DENY
             if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in ALLOWED_FUNCTIONS:
-                return sqlite3.SQLITE_OK
+                function_calls += 1
+                if function_calls <= MAX_FUNCTION_CALLS:
+                    return sqlite3.SQLITE_OK
+                denied.append(f"more than {MAX_FUNCTION_CALLS} function calls")
+                return sqlite3.SQLITE_DENY
             if action == sqlite3.SQLITE_FUNCTION:
                 denied.append(f"function {arg2}")
             elif action == getattr(sqlite3, "SQLITE_RECURSIVE", 33):
@@ -175,15 +197,34 @@ def execute(path, sql, limit=100, timeout_s=DEFAULT_TIMEOUT_S, max_steps=DEFAULT
                 denied.append(f"operation code {action}")
             return sqlite3.SQLITE_DENY
 
+        def expire():
+            stop_reason.append(f"time limit of {timeout_s:g}s exceeded")
+            conn.interrupt()
+
         conn.set_progress_handler(progress, PROGRESS_EVERY)
         conn.set_authorizer(authorize)
+        # The progress handler counts instructions, and a few slow instructions can run for minutes
+        # before it is next called. The watchdog stops the statement at the next loop step instead.
+        watchdog = threading.Timer(timeout_s, expire)
+        watchdog.daemon = True
         started = time.perf_counter()
+        watchdog.start()
         try:
             cursor = conn.execute(sql)
             if cursor.description is None:
                 raise QueryRejected("Statement returns no result set")
-            rows = cursor.fetchmany(limit + 1)
             columns = [c[0] for c in cursor.description]
+            rows, size = [], 0
+            while len(rows) <= limit:
+                row = cursor.fetchone()
+                if row is None:
+                    break
+                size += sum(len(v) if isinstance(v, (str, bytes)) else 8 for v in row)
+                if size > MAX_RESULT_BYTES:
+                    raise BudgetExceeded(f"Query aborted: result is larger than {MAX_RESULT_BYTES} bytes")
+                rows.append(row)
+            if time.monotonic() > deadline:
+                raise BudgetExceeded(f"Query aborted: time limit of {timeout_s:g}s exceeded")
         except (sqlite3.Error, sqlite3.Warning) as exc:
             message = str(exc)
             if stop_reason:
@@ -198,6 +239,8 @@ def execute(path, sql, limit=100, timeout_s=DEFAULT_TIMEOUT_S, max_steps=DEFAULT
         except MemoryError as exc:
             raise BudgetExceeded("Query aborted: out of memory") from exc
         finally:
+            watchdog.cancel()
+            watchdog.join()
             conn.set_authorizer(None)
             conn.set_progress_handler(None, 0)
 
