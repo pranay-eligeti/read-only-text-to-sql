@@ -40,11 +40,11 @@ Without a model, `python assistant.py "revenue by country"` runs one of three fi
 | Internal-name refusal | `sqlite_*`, `pragma_*`, `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree`, quoted or not |
 | Connection | writes (`mode=ro`, `query_only`), `ATTACH` (limit 0), extension loading |
 | Authorizer | every operation except `SELECT`, reads of this database's tables and at most 40 calls to listed functions; recursive CTEs; built-in virtual tables such as `dbstat` |
-| Budgets | 2 s wall clock, 5,000,000 VM instructions, 100 kB per value, 5 MB per result, expression and compound limits, at most 1000 rows |
+| Budgets | 2 s wall clock, 5,000,000 VM instructions, 20 kB per value, 5 MB per result, expression and compound limits, at most 1000 rows |
 
 **Why the name check exists.** SQLite does not invoke the authorizer for columns matched by `JOIN ... USING` or `NATURAL JOIN`, so `SELECT count(*) FROM Genre JOIN sqlite_master USING(name)` passed a table allowlist built on the authorizer alone. It is now refused and covered by tests. The price: a query with one of those strings inside a text literal is also refused.
 
-**Why the small value and call limits.** SQLite cannot be interrupted inside one function call, and counts instructions rather than time between checks of the clock. With 1 MB values, a query calling `instr` once per row took seconds per row and ran far past the 2 s limit. A watchdog thread now interrupts the statement, and the value and call limits bound how long a single row can take. The 2 s limit is therefore approximate: a single row of worst-case calls can overrun it by a few seconds.
+**Why the small value and call limits.** SQLite cannot be interrupted inside one function call, and its progress handler counts instructions rather than time. With 1 MB values, a query calling `instr` once per row took seconds per row and ran far past the 2 s limit; even at 100 kB, one row of `trim` calls with a long character set took 26 s. A watchdog thread now interrupts the statement, and the 20 kB value and 40 call limits keep a single row to about 2 s in the worst case found, so the deadline can be overrun by about that much. The price: a long `group_concat` (for example every track name in a large genre) is refused.
 
 ## Measured results
 

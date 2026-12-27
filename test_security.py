@@ -150,10 +150,12 @@ class GuardTests(unittest.TestCase):
         # Each row costs one slow instr() call but almost no VM instructions, so the progress
         # handler alone would not look at the clock for hundreds of rows.
         value = "'aaaaaaaaaa'"
-        for _ in range(3):
+        for _ in range(2):
             value = f"replace({value},'a','aaaaaaaaaa')"
-        sql = (f"WITH c AS MATERIALIZED (SELECT replace({value},'a','aaaaaaaaa') AS s) "
-               "SELECT sum(instr(s, substr(s,1,45000) || 'b')) FROM c, Big")
+        # trim() compares every character of the value with every character of the set.
+        sql = (f"WITH c AS MATERIALIZED (SELECT replace({value},'a','aaaaaaaaaaaaaaaaaaa') AS s, "
+               f"replace(substr({value},1,900),'a','b') || 'a' AS chars FROM Big LIMIT 1) "
+               "SELECT sum(length(trim(s, chars))) FROM c, Big")
         started = time.monotonic()
         with self.assertRaisesRegex(sqlguard.BudgetExceeded, "time limit"):
             sqlguard.execute(self.db, sql, timeout_s=0.3)
